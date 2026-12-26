@@ -490,7 +490,31 @@ fn cpp_link_stdlib(target: &str) {
     }
 }
 
+// The bundled rocksdb/ and snappy/ (this repository's submodules, at their pinned commits) are the
+// only RocksDB and Snappy sources this build uses (FreeBSD aside, where it links the system's).
+// The variables below select or tune a prebuilt library or other headers: each fails here. A
+// missing tree is still fetched by update_submodules(), at the same pinned commits.
+const SOURCE_OVERRIDES: &[&str] = &[
+    "ROCKSDB_LIB_DIR",
+    "ROCKSDB_STATIC",
+    "ROCKSDB_COMPILE",
+    "ROCKSDB_INCLUDE_DIR",
+    "SNAPPY_LIB_DIR",
+    "SNAPPY_STATIC",
+    "SNAPPY_COMPILE",
+];
+
+fn bundled_sources_only() {
+    for name in SOURCE_OVERRIDES {
+        println!("cargo:rerun-if-env-changed={name}");
+        if env::var_os(name).is_some() {
+            panic!("{name} is set: this librocksdb-sys builds only its bundled RocksDB and Snappy");
+        }
+    }
+}
+
 fn main() {
+    bundled_sources_only();
     if !Path::new("rocksdb/AUTHORS").exists() {
         update_submodules();
     }
