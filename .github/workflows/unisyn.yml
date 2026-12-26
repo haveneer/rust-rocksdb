@@ -1,0 +1,144 @@
+name: Unisyn
+
+# The fork's own checks. Unisyn is a rust-rocksdb release tag (UNISYN_BASE) plus a --no-ff merge
+# of each branch (one change each; ci/rust-1.89 first, as the others stack on it, since the tag's
+# own CI no longer builds on its 1.88 MSRV), then this commit; upstream's rust.yml tests every pushed
+# branch (Unisyn and each branch alone) on Linux, macOS and Windows. This workflow adds, on every
+# push of Unisyn:
+# - integrity: Unisyn changes from UNISYN_BASE exactly the files of CHANGED_FILES (and this
+#   workflow); librocksdb-sys/rocksdb is a commit of ROCKSDB_FORK under one of its unisyn/* tags,
+#   which are never moved nor deleted; snappy/ is upstream's;
+# - test fails first: each merged branch carries a commit whose `Red: <script>` trailers name
+#   checks that must fail there, before its change, and pass on Unisyn. A merged branch without
+#   such a commit is reported, not failed (a dependency bump has no red check).
+on:
+  push:
+    branches: [Unisyn]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unisyn-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # rust-rocksdb v0.25.0 (librocksdb-sys 0.19.0+11.8.1). Update it with Unisyn's base.
+  UNISYN_BASE: 46d7e4f10dd9f8dbb219893592a1cab9bdc109c6
+  ROCKSDB_FORK: https://github.com/haveneer/rocksdb
+  SNAPPY_COMMIT: 23b3286820105438c5dbb9bc22f1bb85c5812c8a
+  # every file Unisyn changes from UNISYN_BASE, this workflow aside
+  CHANGED_FILES: >-
+    .github/workflows/rust.yml .gitmodules Cargo.toml README.md ci/check-vendored-source-only.sh
+    librocksdb-sys/Cargo.toml librocksdb-sys/build.rs librocksdb-sys/rocksdb rust-toolchain.toml
+    src/db.rs src/merge_operator.rs src/perf.rs src/snapshot.rs
+    src/transactions/optimistic_transaction_db.rs src/transactions/transaction.rs
+    src/transactions/transaction_db.rs
+
+jobs:
+  integrity:
+    name: Integrity against the release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      reds: ${{ steps.reds.outputs.reds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Only the listed files change from the release tag
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$UNISYN_BASE" HEAD
+          changed="$(git diff --name-only --no-renames "$UNISYN_BASE" HEAD -- . ':!.github/workflows/unisyn.yml' | sort)"
+          read -ra files <<< "$CHANGED_FILES"
+          listed="$(printf '%s\n' "${files[@]}" | sort)"
+          [ "$changed" = "$listed" ] || {
+            echo "::error::Unisyn changes other files than CHANGED_FILES:"; diff <(echo "$listed") <(echo "$changed"); exit 1; }
+          echo "Unisyn changes from $UNISYN_BASE: $CHANGED_FILES"
+
+      - name: The submodules are the fork's RocksDB (under a pin tag) and upstream's Snappy
+        run: |
+          set -euo pipefail
+          rocksdb="$(git ls-tree HEAD librocksdb-sys/rocksdb | awk '$1 == 160000 {print $3}')"
+          snappy="$(git ls-tree HEAD librocksdb-sys/snappy | awk '$1 == 160000 {print $3}')"
+          [ "$snappy" = "$SNAPPY_COMMIT" ] || { echo "::error::snappy/ is $snappy, not $SNAPPY_COMMIT"; exit 1; }
+          url="$(git config -f .gitmodules --get submodule.rocksdb_sys/rocksdb.url)"
+          [ "$url" = "$ROCKSDB_FORK.git" ] || { echo "::error::rocksdb/ comes from $url"; exit 1; }
+          git clone --quiet --bare --filter=tree:0 "$ROCKSDB_FORK" "$RUNNER_TEMP/rocksdb"
+          tags="$(git -C "$RUNNER_TEMP/rocksdb" tag --list 'unisyn/*' --contains "$rocksdb")"
+          [ -n "$tags" ] || { echo "::error::rocksdb/ $rocksdb is under no unisyn/* tag of $ROCKSDB_FORK"; exit 1; }
+          echo "rocksdb/ = $ROCKSDB_FORK @ $rocksdb, under: ${tags//$'\n'/ }; snappy/ = $snappy"
+
+      - id: reds
+        name: Red checks of the merged branches
+        run: |
+          set -euo pipefail
+          reds=$(git rev-list --merges --first-parent --parents "$UNISYN_BASE..HEAD" |
+            while read -r merge _first second _; do
+              name=$(git log -1 --format=%s "$merge" | sed -n 's/^Merge \(.*\) into Unisyn$/\1/p')
+              found=0
+              for c in $(git rev-list --reverse "$UNISYN_BASE..$second"); do
+                red=$(git log -1 --format='%(trailers:key=Red,valueonly,unfold,separator=%x3A)' "$c")
+                [ -n "$red" ] || continue
+                found=1
+                jq -nc --arg name "${name:-$second}" --arg sha "$c" --arg red "$red" '{name: $name, sha: $sha, red: $red}'
+              done
+              [ "$found" = 1 ] || echo "::notice::${name:-$second}: no red check (Red: trailer)" >&2
+            done | jq -sc 'unique_by(.sha)')
+          echo "reds=$reds" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "red first: \(.red) at \(.sha) (\(.name))"' <<< "$reds"
+
+  red-first:
+    needs: integrity
+    if: needs.integrity.outputs.reds != '[]'
+    name: "test fails first: ${{ matrix.red.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        red: ${{ fromJSON(needs.integrity.outputs.reds) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # the test commit too (the history, without blobs)
+          fetch-depth: 0
+          filter: blob:none
+          submodules: true
+          persist-credentials: false
+      - name: Install libclang, and the toolchain of rust-toolchain.toml
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -qqy libclang-dev
+          rustup toolchain install
+      - name: Each named check fails at its test commit, and passes on Unisyn
+        env:
+          RED: ${{ matrix.red.red }}
+          TEST_SHA: ${{ matrix.red.sha }}
+        run: |
+          set -uo pipefail
+          IFS=: read -ra checks <<< "$RED"
+          git worktree add --quiet "$RUNNER_TEMP/red" "$TEST_SHA"
+          git -C "$RUNNER_TEMP/red" submodule update --quiet --init --depth 1
+          bad=0
+          for c in "${checks[@]}"; do
+            if (cd "$RUNNER_TEMP/red" && "./$c") > "$RUNNER_TEMP/red.log" 2>&1; then
+              echo "::error::$c passes at $TEST_SHA, before its change"; bad=1
+            else
+              echo "RED as expected at $TEST_SHA: $c"; tail -3 "$RUNNER_TEMP/red.log"
+            fi
+            if "./$c" > "$RUNNER_TEMP/green.log" 2>&1; then
+              echo "GREEN on Unisyn: $c"
+            else
+              echo "::error::$c fails on Unisyn"; tail -20 "$RUNNER_TEMP/green.log"; bad=1
+            fi
+          done
+          exit "$bad"
